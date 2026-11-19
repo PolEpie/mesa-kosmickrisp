@@ -473,6 +473,17 @@ void kk_cmd_write(struct kk_cmd_buffer *cmd, struct libkk_imm_write write);
 void kk_cmd_track_vertex_dependencies(struct kk_cmd_buffer *cmd,
                                       const VkDependencyInfo *dep);
 
+/* Whether a render pass with these attachments should be recorded as a
+ * suspending/resuming pass that can be stitched with its neighbours. */
+bool kk_merge_history_should_merge(struct kk_device *dev,
+                                   const struct kk_merge_key *key);
+
+/* Tells the history how many passes with these attachments ended up chained
+ * together in one committed chain. */
+void kk_merge_history_record_chain(struct kk_device *dev,
+                                   const struct kk_merge_key *key,
+                                   uint32_t length);
+
 void kk_cmd_buffer_set_label(struct kk_cmd_buffer *cb, const char *label);
 
 #endif

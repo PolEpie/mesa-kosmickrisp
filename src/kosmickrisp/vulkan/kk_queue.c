@@ -239,6 +239,7 @@ kk_queue_commit_segments(struct kk_queue *queue,
    struct kk_device *dev = kk_queue_device(queue);
    struct util_dynarray cmd_bufs = UTIL_DYNARRAY_INIT;
    struct kk_merge_commit *merge = NULL;
+   uint32_t chain_length = 0u;
 
    for (uint32_t i = 0; i < count; i++) {
       const struct kk_cmd_segment *segment = &segments[i];
@@ -271,7 +272,11 @@ kk_queue_commit_segments(struct kk_queue *queue,
       }
       util_dynarray_append(&cmd_bufs, segment->cmd_buf);
       queue->vertex_wait |= segment->vertex_wait;
+      if (segment->merge_desc)
+         chain_length++;
       if (segment->merge_desc && !chain_next) {
+         kk_merge_history_record_chain(dev, &segment->key, chain_length);
+         chain_length = 0u;
          mtl_command_buffer *closer =
             kk_queue_bookend(queue, merge, segment->merge_desc, false);
          util_dynarray_append(&cmd_bufs, closer);

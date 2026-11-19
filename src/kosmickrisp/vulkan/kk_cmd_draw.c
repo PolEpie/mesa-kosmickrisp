@@ -314,12 +314,23 @@ kk_setup_merge_descriptor(struct kk_cmd_buffer *cmd,
    key->layer_count = render->layer_count;
    key->view_mask = render->view_mask;
    memcpy(key->color_map, render->color_map, sizeof(key->color_map));
+   for (uint32_t i = 0; i < render->color_att_count; i++)
+      key->color[i] = render->color_att[i].iview;
+   key->depth = render->depth_att.iview;
+   key->stencil = render->stencil_att.iview;
+
+   /* A merged pass costs an opener, a closer and a fence on top of the pass
+    * itself. That only pays off when the pass chains with others, which is
+    * only known once the whole submission is seen, long after the pass has
+    * been recorded. Predict it from what passes with these attachments did
+    * before. */
+   if (!kk_merge_history_should_merge(kk_cmd_buffer_device(cmd), key))
+      return;
 
    mtl_render_pass_descriptor *copy =
       mtl_new_render_pass_descriptor_copy(pass_descriptor);
    for (uint32_t i = 0; i < render->color_att_count; i++) {
       const uint8_t logical_index = render->color_map[i];
-      key->color[i] = render->color_att[i].iview;
       if (!render->color_att[i].iview ||
           logical_index == MESA_VK_ATTACHMENT_UNUSED)
          continue;
@@ -328,13 +339,11 @@ kk_setup_merge_descriptor(struct kk_cmd_buffer *cmd,
          MTL_STORE_ACTION_STORE);
    }
    if (render->depth_att.iview) {
-      key->depth = render->depth_att.iview;
       mtl_render_pass_attachment_descriptor_set_store_action(
          mtl_render_pass_descriptor_get_depth_attachment(copy),
          MTL_STORE_ACTION_STORE);
    }
    if (render->stencil_att.iview) {
-      key->stencil = render->stencil_att.iview;
       mtl_render_pass_attachment_descriptor_set_store_action(
          mtl_render_pass_descriptor_get_stencil_attachment(copy),
          MTL_STORE_ACTION_STORE);

@@ -77,6 +77,22 @@ struct kk_precompiled_cache {
    struct kk_precompiled_shader shaders[LIBKK_NUM_PROGRAMS];
 };
 
+#define KK_MERGE_HISTORY_SIZE 256
+
+/* How long the chains of stitched render passes with the same attachments
+ * were recently. Used to avoid stitching passes that never chain. */
+struct kk_merge_history {
+   simple_mtx_t lock;
+   struct {
+      /* Hash of the attachments (struct kk_merge_key), 0 when unused */
+      uint32_t hash;
+      /* Moving average of the chain length, in 1/16ths */
+      uint32_t avg_length;
+      /* Passes with these attachments seen while the history was low */
+      uint32_t seen;
+   } entries[KK_MERGE_HISTORY_SIZE];
+};
+
 struct kk_device {
    struct vk_device vk;
 
@@ -104,6 +120,8 @@ struct kk_device {
    /* Geomtry heap */
    struct kk_bo *heap;
    util_once_flag heap_init_once;
+
+   struct kk_merge_history merge_history;
 
    bool gpu_capture_active;
 };

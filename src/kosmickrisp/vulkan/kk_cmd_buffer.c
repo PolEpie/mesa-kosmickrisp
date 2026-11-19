@@ -11,6 +11,7 @@
 #include "kk_cmd_pool.h"
 #include "kk_debug.h"
 #include "kk_descriptor_set_layout.h"
+#include "kk_device.h"
 #include "kk_entrypoints.h"
 #include "kk_format.h"
 #include "kk_image_view.h"
@@ -104,6 +105,70 @@ kk_cmd_pending_barrier_hits(const struct kk_cmd_buffer *cmd,
          return true;
    }
    return false;
+}
+
+/* Chains shorter than this on average are not worth the opener, closer and
+ * fence a merged pass needs, in 1/16ths of a pass. */
+#define KK_MERGE_MIN_AVG_LENGTH (28u)
+/* Cap on the chain length fed to the moving average, in passes. */
+#define KK_MERGE_MAX_TRACKED_LENGTH (16u)
+/* Chain lengths can only be observed for merged passes, so periodically merge
+ * a burst of consecutive passes that are predicted not to chain. A burst has to
+ * be long enough to cover whole chains and short enough to make the wasted
+ * work negligible. The period must divide 2^32. */
+#define KK_MERGE_SAMPLE_PERIOD (512u)
+#define KK_MERGE_SAMPLE_BURST (32u)
+
+static uint32_t
+kk_merge_history_hash(const struct kk_merge_key *key)
+{
+   const uint32_t hash = _mesa_hash_data(key, sizeof(*key));
+   return hash ? hash : 1u;
+}
+
+bool
+kk_merge_history_should_merge(struct kk_device *dev,
+                              const struct kk_merge_key *key)
+{
+   struct kk_merge_history *history = &dev->merge_history;
+   const uint32_t hash = kk_merge_history_hash(key);
+   bool merge = true;
+
+   simple_mtx_lock(&history->lock);
+   const uint32_t slot = hash % KK_MERGE_HISTORY_SIZE;
+   /* Attachments seen for the first time have no history, merge them to
+    * find out how they chain. */
+   if (history->entries[slot].hash == hash &&
+       history->entries[slot].avg_length < KK_MERGE_MIN_AVG_LENGTH) {
+      merge = (history->entries[slot].seen++ % KK_MERGE_SAMPLE_PERIOD) <
+              KK_MERGE_SAMPLE_BURST;
+   }
+   simple_mtx_unlock(&history->lock);
+
+   return merge;
+}
+
+void
+kk_merge_history_record_chain(struct kk_device *dev,
+                              const struct kk_merge_key *key, uint32_t length)
+{
+   struct kk_merge_history *history = &dev->merge_history;
+   const uint32_t hash = kk_merge_history_hash(key);
+   const uint32_t sample = MIN2(length, KK_MERGE_MAX_TRACKED_LENGTH) * 16u;
+
+   simple_mtx_lock(&history->lock);
+   const uint32_t slot = hash % KK_MERGE_HISTORY_SIZE;
+   if (history->entries[slot].hash != hash) {
+      history->entries[slot].hash = hash;
+      history->entries[slot].avg_length = sample;
+      history->entries[slot].seen = 0u;
+   } else {
+      /* Weigh recent chains more so a change in how the passes are used is
+       * picked up quickly. */
+      history->entries[slot].avg_length =
+         (history->entries[slot].avg_length * 3u + sample) / 4u;
+   }
+   simple_mtx_unlock(&history->lock);
 }
 
 static enum mtl_stages
