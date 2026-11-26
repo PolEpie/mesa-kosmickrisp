@@ -11,6 +11,8 @@
 #include "util/cnd_monotonic.h"
 #include "util/timespec.h"
 #include "util/u_vector.h"
+#include "util/os_time.h"
+#include "util/u_thread.h"
 
 #include "wsi_common_entrypoints.h"
 #include "wsi_common_private.h"
@@ -366,6 +368,17 @@ struct wsi_metal_swapchain {
    /* VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR */
    bool opaque_composition;
 
+   /* nextDrawable blocks while the compositor holds every drawable, so a
+    * thread of its own waits for the next one and keeps it ready. The thread
+    * that acquires (the one drawing frames) then doesn't wait, and can acquire
+    * with a timeout of 0 to draw a frame it has nothing to present. */
+   mtx_t drawable_mutex;
+   struct u_cnd_monotonic drawable_cond;
+   thrd_t drawable_thread;
+   bool drawable_thread_started;
+   bool drawable_stop;
+   CAMetalDrawable *drawable_ready;
+
    struct wsi_metal_image images[0];
 };
 VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_metal_swapchain, base.base, VkSwapchainKHR,
@@ -587,6 +600,42 @@ wsi_cmd_blit_image_to_image(const struct wsi_swapchain *chain,
    return result;
 }
 
+static int
+wsi_metal_drawable_thread(void *data)
+{
+   struct wsi_metal_swapchain *chain = data;
+
+   u_thread_setname("WSI drawables");
+
+   mtx_lock(&chain->drawable_mutex);
+   while (!chain->drawable_stop) {
+      if (chain->drawable_ready) {
+         u_cnd_monotonic_wait(&chain->drawable_cond, &chain->drawable_mutex);
+         continue;
+      }
+
+      mtx_unlock(&chain->drawable_mutex);
+      /* Blocks for up to a second when every drawable is in use */
+      CAMetalDrawable *drawable =
+         wsi_metal_layer_acquire_drawable(chain->surface->pLayer);
+      mtx_lock(&chain->drawable_mutex);
+
+      if (!drawable)
+         continue;
+
+      if (chain->drawable_stop) {
+         wsi_metal_release_drawable(drawable);
+         break;
+      }
+
+      chain->drawable_ready = drawable;
+      u_cnd_monotonic_broadcast(&chain->drawable_cond);
+   }
+   mtx_unlock(&chain->drawable_mutex);
+
+   return 0;
+}
+
 static VkResult
 wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
                                        const VkAcquireNextImageInfoKHR *info,
@@ -594,38 +643,60 @@ wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
 {
    struct wsi_metal_swapchain *chain =
       (struct wsi_metal_swapchain *)wsi_chain;
-   struct timespec start_time, end_time;
-   struct timespec rel_timeout;
+   struct timespec abs_timespec = { 0 };
+   const uint64_t abs_timeout = os_time_get_absolute_timeout(info->timeout);
 
-   timespec_from_nsec(&rel_timeout, info->timeout);
+   if (info->timeout != 0 && abs_timeout != OS_TIMEOUT_INFINITE)
+      timespec_from_nsec(&abs_timespec, abs_timeout);
 
-   clock_gettime(CLOCK_MONOTONIC, &start_time);
-   timespec_add(&end_time, &rel_timeout, &start_time);
+   mtx_lock(&chain->drawable_mutex);
 
-   while (1) {
-      /* Try to acquire an drawable. Unfortunately we might block for up to 1 second. */
-      CAMetalDrawable *drawable = wsi_metal_layer_acquire_drawable(chain->surface->pLayer);
-      if (drawable) {
-         uint32_t i = (chain->current_image_index++) % chain->base.image_count;
-         struct wsi_metal_image *image = &chain->images[i];
-         *image_index = i;
-         image->drawable = drawable;
-         if (!wsi_chain->wsi->sw) {
-            chain->base.wsi->metal.bind_drawable_to_vkimage(image->base.blit.image,
-                                                            image->drawable);
-            /* Since present images will only be backed by MTLTextures after acquisition,
-             * we need to re-record the command buffer so it uses the new drawable. */
-            wsi_cmd_blit_image_to_image(wsi_chain, &wsi_chain->image_info, &image->base);
-         }
-         return VK_SUCCESS;
+   if (!chain->drawable_thread_started) {
+      if (thrd_create(&chain->drawable_thread, wsi_metal_drawable_thread,
+                      chain) != thrd_success) {
+         mtx_unlock(&chain->drawable_mutex);
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
-
-      /* Check for timeout. */
-      struct timespec current_time;
-      clock_gettime(CLOCK_MONOTONIC, &current_time);
-      if (timespec_after(&current_time, &end_time))
-         return VK_NOT_READY;
+      chain->drawable_thread_started = true;
    }
+
+   CAMetalDrawable *drawable;
+   while (!(drawable = chain->drawable_ready)) {
+      if (info->timeout == 0)
+         break;
+
+      if (abs_timeout == OS_TIMEOUT_INFINITE) {
+         u_cnd_monotonic_wait(&chain->drawable_cond, &chain->drawable_mutex);
+      } else if (u_cnd_monotonic_timedwait(&chain->drawable_cond,
+                                           &chain->drawable_mutex,
+                                           &abs_timespec) == thrd_timedout) {
+         break;
+      }
+   }
+
+   if (drawable) {
+      /* The thread waits for the next one */
+      chain->drawable_ready = NULL;
+      u_cnd_monotonic_broadcast(&chain->drawable_cond);
+   }
+
+   mtx_unlock(&chain->drawable_mutex);
+
+   if (!drawable)
+      return info->timeout == 0 ? VK_NOT_READY : VK_TIMEOUT;
+
+   uint32_t i = (chain->current_image_index++) % chain->base.image_count;
+   struct wsi_metal_image *image = &chain->images[i];
+   *image_index = i;
+   image->drawable = drawable;
+   if (!wsi_chain->wsi->sw) {
+      chain->base.wsi->metal.bind_drawable_to_vkimage(image->base.blit.image,
+                                                      image->drawable);
+      /* Since present images will only be backed by MTLTextures after acquisition,
+       * we need to re-record the command buffer so it uses the new drawable. */
+      wsi_cmd_blit_image_to_image(wsi_chain, &wsi_chain->image_info, &image->base);
+   }
+   return VK_SUCCESS;
 }
 
 static VkResult
@@ -845,6 +916,17 @@ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
    struct wsi_metal_swapchain *chain =
       (struct wsi_metal_swapchain *)wsi_chain;
 
+   mtx_lock(&chain->drawable_mutex);
+   chain->drawable_stop = true;
+   u_cnd_monotonic_broadcast(&chain->drawable_cond);
+   mtx_unlock(&chain->drawable_mutex);
+   if (chain->drawable_thread_started)
+      thrd_join(chain->drawable_thread, NULL);
+   if (chain->drawable_ready)
+      wsi_metal_release_drawable(chain->drawable_ready);
+   u_cnd_monotonic_destroy(&chain->drawable_cond);
+   mtx_destroy(&chain->drawable_mutex);
+
    for (uint32_t i = 0; i < chain->base.image_count; i++) {
       struct wsi_metal_image *image = &chain->images[i];
       if (image->drawable) {
@@ -957,6 +1039,17 @@ wsi_metal_surface_create_swapchain(VkIcdSurfaceBase *icd_surface,
       goto fail_present_info;
    }
 
+   if (mtx_init(&chain->drawable_mutex, mtx_plain) != thrd_success) {
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      goto fail_drawable_mutex;
+   }
+
+   if (u_cnd_monotonic_init(&chain->drawable_cond) != thrd_success) {
+      mtx_destroy(&chain->drawable_mutex);
+      result = VK_ERROR_OUT_OF_HOST_MEMORY;
+      goto fail_drawable_mutex;
+   }
+
    if (wsi_device->metal.get_mtl4_command_queue) {
       void *mtl4_queue = wsi_device->metal.get_mtl4_command_queue(chain->base.device);
       if (mtl4_queue)
@@ -985,6 +1078,10 @@ fail_init_images:
    for (uint32_t i = 0; i < created_image_count; i++)
       wsi_metal_destroy_image(chain, &chain->images[i]);
 
+   u_cnd_monotonic_destroy(&chain->drawable_cond);
+   mtx_destroy(&chain->drawable_mutex);
+
+fail_drawable_mutex:
    wsi_metal_release_present_info(chain->present_info);
 
 fail_present_info:
