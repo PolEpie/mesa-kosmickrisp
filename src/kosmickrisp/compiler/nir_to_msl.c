@@ -70,6 +70,41 @@ static const char *sysval_table[SYSTEM_VALUE_MAX] = {
 static const char *sysval_sample_mask_in_post_depth_coverage =
    "uint gl_SampleMask [[sample_mask, post_depth_coverage]]";
 
+/* Metal rejects [[thread_index_in_simdgroup]] and [[threads_per_simdgroup]] on
+ * a vertex function's inputs, though it compiles the simd-group functions
+ * (simd_min, simd_ballot, ...) there. A vertex function computes the two in
+ * its body instead, see emit_vertex_subgroup_sysvals.
+ */
+static bool
+stage_computes_subgroup_sysvals(mesa_shader_stage stage, unsigned sysval)
+{
+   return stage == MESA_SHADER_VERTEX &&
+          (sysval == SYSTEM_VALUE_SUBGROUP_INVOCATION ||
+           sysval == SYSTEM_VALUE_SUBGROUP_SIZE);
+}
+
+/* The subgroup size is the Apple GPU SIMD-group width, the one KK advertises.
+ * The invocation is the lane's rank among the active lanes, which is its lane
+ * index as long as the active lanes are contiguous from lane 0: true on entry,
+ * where only the tail of a partly filled SIMD-group is inactive. It must be
+ * taken before any divergent control flow.
+ */
+static void
+emit_vertex_subgroup_sysvals(struct nir_to_msl_ctx *ctx, nir_shader *shader)
+{
+   if (shader->info.stage != MESA_SHADER_VERTEX)
+      return;
+
+   if (BITSET_TEST(shader->info.system_values_read,
+                   SYSTEM_VALUE_SUBGROUP_SIZE))
+      P_IND(ctx, "const uint gl_SubGroupSize = 32u;\n");
+
+   if (BITSET_TEST(shader->info.system_values_read,
+                   SYSTEM_VALUE_SUBGROUP_INVOCATION))
+      P_IND(ctx, "const uint gl_SubGroupInvocation = "
+                 "simd_prefix_exclusive_sum(1u);\n");
+}
+
 static void
 emit_sysvals(struct nir_to_msl_ctx *ctx, nir_shader *shader)
 {
@@ -86,6 +121,9 @@ emit_sysvals(struct nir_to_msl_ctx *ctx, nir_shader *shader)
          sysval = sysval_table[i];
 
       assert(sysval);
+      if (stage_computes_subgroup_sysvals(shader->info.stage, i))
+         continue;
+
       P_IND(ctx, "%s,\n", sysval);
    }
 }
@@ -2529,6 +2567,8 @@ nir_to_msl(nir_shader *shader, struct nir_to_msl_options *options)
    P(&ctx, ")\n");
    P(&ctx, "{\n");
    ctx.indentlevel++;
+
+   emit_vertex_subgroup_sysvals(&ctx, shader);
 
    /* KK_WORKAROUND_19 */
    if (!(ctx.disabled_workarounds & BITFIELD64_BIT(19))) {
