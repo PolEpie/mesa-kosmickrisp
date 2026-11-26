@@ -526,7 +526,9 @@ mtl_compute_write_timestamp(mtl_compute_encoder *encoder,
       id<MTL4ComputeCommandEncoder> enc =
          (id<MTL4ComputeCommandEncoder>)encoder;
       id<MTL4CounterHeap> h = (id<MTL4CounterHeap>)heap;
-      [enc writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed
+      /* Relaxed timestamps may be sampled at the encoder's boundaries, and
+       * compute encoders are chained across commands, so most came back 0. */
+      [enc writeTimestampWithGranularity:MTL4TimestampGranularityPrecise
                                 intoHeap:h
                                  atIndex:index];
    }
