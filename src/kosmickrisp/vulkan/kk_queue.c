@@ -154,11 +154,10 @@ kk_queue_begin_bookend(struct kk_queue *queue, struct kk_merge_commit *merge)
    return bookend.cmd_buf;
 }
 
-static mtl_command_buffer *
-kk_queue_bookend(struct kk_queue *queue, struct kk_merge_commit *merge,
-                 mtl_render_pass_descriptor *descriptor, bool suspending)
+static void
+kk_encode_bookend(struct kk_queue *queue, mtl_command_buffer *cmd_buf,
+                  mtl_render_pass_descriptor *descriptor, bool suspending)
 {
-   mtl_command_buffer *cmd_buf = kk_queue_begin_bookend(queue, merge);
    mtl_render_encoder *encoder = mtl_new_render_command_encoder_with_options(
       cmd_buf, descriptor, suspending, !suspending);
    if (suspending)
@@ -167,8 +166,6 @@ kk_queue_bookend(struct kk_queue *queue, struct kk_merge_commit *merge,
       mtl_barrier_after_stages(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL);
    mtl_end_encoding(encoder);
    mtl_release(encoder);
-   mtl_end_command_buffer(cmd_buf);
-   return cmd_buf;
 }
 
 /* Vertex work recorded in resuming render encoders is not held back by queue
@@ -177,31 +174,68 @@ kk_queue_bookend(struct kk_queue *queue, struct kk_merge_commit *merge,
  * honored, so wait here for the earlier stages that vertex work recorded since
  * the last wait depends on, and update the fence the opener waits on before
  * its vertex stage. */
-static mtl_command_buffer *
-kk_queue_merge_wait(struct kk_queue *queue, struct kk_merge_commit *merge,
-                    enum mtl_stages stages)
+static void
+kk_encode_merge_wait(struct kk_queue *queue, mtl_command_buffer *cmd_buf,
+                     enum mtl_stages stages)
 {
-   mtl_command_buffer *cmd_buf = kk_queue_begin_bookend(queue, merge);
    mtl_compute_encoder *encoder = mtl_new_compute_command_encoder(cmd_buf);
    mtl_barrier_after_queue_stages(encoder, stages, MTL_STAGE_DISPATCH);
    mtl_update_fence(encoder, queue->merge_fence, MTL_STAGE_DISPATCH);
    mtl_end_encoding(encoder);
    mtl_release(encoder);
-   mtl_end_command_buffer(cmd_buf);
-   return cmd_buf;
 }
 
-static mtl_command_buffer *
-kk_queue_merge_fence(struct kk_queue *queue, struct kk_merge_commit *merge)
+static void
+kk_encode_merge_fence(mtl_command_buffer *cmd_buf)
 {
-   mtl_command_buffer *cmd_buf = kk_queue_begin_bookend(queue, merge);
    mtl_compute_encoder *encoder = mtl_new_compute_command_encoder(cmd_buf);
    mtl_barrier_after_queue_stages(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL);
    mtl_barrier_after_stages(encoder, MTL_STAGE_ALL, MTL_STAGE_ALL);
    mtl_end_encoding(encoder);
    mtl_release(encoder);
+}
+
+/* Each command buffer is a submission the kernel prepares, which is where a
+ * frame's time went with a command buffer for every wait, opener, closer and
+ * fence. The command buffer a chain of merged passes starts with holds the fence
+ * ending the chain before it (when that directly precedes), the wait for
+ * earlier work (when there is any to wait for), and the opener. */
+static void
+kk_queue_merge_open(struct kk_queue *queue, struct kk_merge_commit *merge,
+                    mtl_render_pass_descriptor *descriptor, bool fence,
+                    enum mtl_stages wait, struct util_dynarray *out)
+{
+   mtl_command_buffer *cmd_buf = kk_queue_begin_bookend(queue, merge);
+   if (fence)
+      kk_encode_merge_fence(cmd_buf);
+   if (wait)
+      kk_encode_merge_wait(queue, cmd_buf, wait);
+   kk_encode_bookend(queue, cmd_buf, descriptor, true);
    mtl_end_command_buffer(cmd_buf);
-   return cmd_buf;
+   util_dynarray_append(out, cmd_buf);
+}
+
+/* The closer, in a command buffer of its own: with the fence encoded after it in
+ * the same command buffer the GPU hung. */
+static void
+kk_queue_merge_close(struct kk_queue *queue, struct kk_merge_commit *merge,
+                     mtl_render_pass_descriptor *descriptor,
+                     struct util_dynarray *out)
+{
+   mtl_command_buffer *cmd_buf = kk_queue_begin_bookend(queue, merge);
+   kk_encode_bookend(queue, cmd_buf, descriptor, false);
+   mtl_end_command_buffer(cmd_buf);
+   util_dynarray_append(out, cmd_buf);
+}
+
+static void
+kk_queue_merge_fence(struct kk_queue *queue, struct kk_merge_commit *merge,
+                     struct util_dynarray *out)
+{
+   mtl_command_buffer *cmd_buf = kk_queue_begin_bookend(queue, merge);
+   kk_encode_merge_fence(cmd_buf);
+   mtl_end_command_buffer(cmd_buf);
+   util_dynarray_append(out, cmd_buf);
 }
 
 static bool
@@ -240,6 +274,8 @@ kk_queue_commit_segments(struct kk_queue *queue,
    struct util_dynarray cmd_bufs = UTIL_DYNARRAY_INIT;
    struct kk_merge_commit *merge = NULL;
    uint32_t chain_length = 0u;
+   /* The fence that ends a chain waits to join the next chain's opener */
+   bool fence_pending = false;
 
    for (uint32_t i = 0; i < count; i++) {
       const struct kk_cmd_segment *segment = &segments[i];
@@ -257,19 +293,16 @@ kk_queue_commit_segments(struct kk_queue *queue,
       const bool chain_next =
          i + 1u < count && kk_segments_chain(segment, &segments[i + 1u]);
 
-      if (segment->merge_desc && !chain_prev) {
-         if (util_dynarray_num_elements(&cmd_bufs, mtl_command_buffer *))
-            kk_queue_commit_group(queue, &cmd_bufs, NULL, NULL, NULL);
-         if (queue->vertex_wait) {
-            util_dynarray_append(
-               &cmd_bufs,
-               kk_queue_merge_wait(queue, merge, queue->vertex_wait));
-            queue->vertex_wait = 0;
-         }
-         mtl_command_buffer *opener =
-            kk_queue_bookend(queue, merge, segment->merge_desc, true);
-         util_dynarray_append(&cmd_bufs, opener);
+      const bool opens = segment->merge_desc && !chain_prev;
+      if (opens) {
+         kk_queue_merge_open(queue, merge, segment->merge_desc, fence_pending,
+                             queue->vertex_wait, &cmd_bufs);
+         queue->vertex_wait = 0;
+      } else if (fence_pending) {
+         kk_queue_merge_fence(queue, merge, &cmd_bufs);
       }
+      fence_pending = false;
+
       util_dynarray_append(&cmd_bufs, segment->cmd_buf);
       queue->vertex_wait |= segment->vertex_wait;
       if (segment->merge_desc)
@@ -277,14 +310,13 @@ kk_queue_commit_segments(struct kk_queue *queue,
       if (segment->merge_desc && !chain_next) {
          kk_merge_history_record_chain(dev, &segment->key, chain_length);
          chain_length = 0u;
-         mtl_command_buffer *closer =
-            kk_queue_bookend(queue, merge, segment->merge_desc, false);
-         util_dynarray_append(&cmd_bufs, closer);
-         util_dynarray_append(&cmd_bufs, kk_queue_merge_fence(queue, merge));
-         if (i + 1u < count)
-            kk_queue_commit_group(queue, &cmd_bufs, NULL, NULL, NULL);
+         kk_queue_merge_close(queue, merge, segment->merge_desc, &cmd_bufs);
+         fence_pending = true;
       }
    }
+
+   if (fence_pending)
+      kk_queue_merge_fence(queue, merge, &cmd_bufs);
 
    kk_queue_commit_group(queue, &cmd_bufs, callback, user_data, merge);
    util_dynarray_fini(&cmd_bufs);
