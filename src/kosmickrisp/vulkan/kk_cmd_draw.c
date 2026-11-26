@@ -1640,6 +1640,185 @@ kk_convert_to_indirect_draw(struct kk_cmd_buffer *cmd,
    return true;
 }
 
+/* Same as the libkk_predicate_indirect_* kernels, from a vertex function: a
+ * render encoder can run it, so drawIndirectCount inside a render pass does
+ * not end the pass, storing and loading its attachments, to dispatch them. */
+static const char kk_predicate_msl[] =
+   "#include <metal_stdlib>\n"
+   "using namespace metal;\n"
+   "struct kk_predicate_args {\n"
+   "   ulong out;\n"
+   "   ulong in;\n"
+   "   ulong value;\n"
+   "   uint out_stride_el;\n"
+   "   uint in_stride_el;\n"
+   "   uint op;\n"
+   "};\n"
+   "vertex void kk_predicate(uint id [[vertex_id]],\n"
+   "                         constant kk_predicate_args &a [[buffer(0)]])\n"
+   "{\n"
+   "   uint value = *(device const uint *)a.value;\n"
+   "   bool enabled = a.op == 0u ? value > id\n"
+   "                : a.op == 1u ? value == 0u : value != 0u;\n"
+   "   device uint *out = (device uint *)a.out + id * a.out_stride_el;\n"
+   "   device const uint *in = (device const uint *)a.in + id * a.in_stride_el;\n"
+   "   for (uint i = 0u; i < a.out_stride_el; i++)\n"
+   "      out[i] = enabled ? in[i] : 0u;\n"
+   "}\n";
+
+struct kk_predicate_args {
+   uint64_t out;
+   uint64_t in;
+   uint64_t value;
+   uint32_t out_stride_el;
+   uint32_t in_stride_el;
+   uint32_t op;
+};
+
+static_assert(KK_PREDICATE_GT_DRAW_ID == 0 && KK_PREDICATE_EQ_ZERO == 1 &&
+                 KK_PREDICATE_NEQ_ZERO == 2,
+              "kk_predicate_msl tests the ops by value");
+
+/* A predicate pipeline the encoder of a pass `vs` was compiled for accepts:
+ * the same color attachment formats and sample count. NULL if it can't be
+ * made. */
+static mtl_render_pipeline_state *
+kk_get_predicate_pipeline(struct kk_device *dev, const struct kk_shader *vs)
+{
+   struct kk_predicate_pipelines *cache = &dev->predicate_pipelines;
+   const uint32_t sample_count =
+      vs->info.vs.has_ms ? vs->info.vs.sample_count : 0u;
+   mtl_render_pipeline_state *pipeline = NULL;
+
+   simple_mtx_lock(&cache->lock);
+   for (uint32_t i = 0; i < cache->count; i++) {
+      if (cache->entries[i].sample_count == sample_count &&
+          memcmp(cache->entries[i].rt_formats, vs->info.vs.rt_formats,
+                 sizeof(vs->info.vs.rt_formats)) == 0) {
+         pipeline = cache->entries[i].pipeline;
+         goto unlock;
+      }
+   }
+
+   if (cache->count == KK_PREDICATE_PIPELINES)
+      goto unlock;
+
+   if (cache->function == NULL) {
+      cache->library = mtl_new_library(
+         dev->mtl_compiler_handle, kk_predicate_msl,
+         kk_device_physical(dev)->info.msl_version, MTL_MATH_MODE_SAFE,
+         MTL_MATH_FLOATING_POINT_FUNCTIONS_PRECISE);
+      if (cache->library == NULL)
+         goto unlock;
+      cache->function =
+         mtl_new_library_function_descriptor(cache->library, "kk_predicate");
+      if (cache->function == NULL)
+         goto unlock;
+   }
+
+   mtl_render_pipeline_descriptor *descriptor =
+      mtl_new_render_pipeline_descriptor();
+   mtl_render_pipeline_descriptor_set_vertex_shader(descriptor,
+                                                    cache->function);
+   mtl_render_pipeline_descriptor_set_rasterization_enabled(descriptor, false);
+   mtl_render_pipeline_descriptor_set_input_primitive_topology(
+      descriptor, MTL_PRIMITIVE_TOPOLOGY_CLASS_POINT);
+   for (uint8_t i = 0; i < MAX_DRAW_BUFFERS; ++i) {
+      if (vs->info.vs.rt_formats[i] != MTL_PIXEL_FORMAT_INVALID)
+         mtl_render_pipeline_descriptor_set_color_attachment_format(
+            descriptor, i, vs->info.vs.rt_formats[i]);
+   }
+   if (sample_count)
+      mtl_render_pipeline_descriptor_set_raster_sample_count(descriptor,
+                                                             sample_count);
+   pipeline = mtl_new_render_pipeline(dev->mtl_compiler_handle, descriptor);
+   mtl_release(descriptor);
+
+   if (pipeline) {
+      memcpy(cache->entries[cache->count].rt_formats, vs->info.vs.rt_formats,
+             sizeof(vs->info.vs.rt_formats));
+      cache->entries[cache->count].sample_count = sample_count;
+      cache->entries[cache->count].pipeline = pipeline;
+      cache->count++;
+   }
+
+unlock:
+   simple_mtx_unlock(&cache->lock);
+   return pipeline;
+}
+
+void
+kk_device_finish_predicate_pipelines(struct kk_device *dev)
+{
+   struct kk_predicate_pipelines *cache = &dev->predicate_pipelines;
+
+   for (uint32_t i = 0; i < cache->count; i++)
+      mtl_release(cache->entries[i].pipeline);
+   if (cache->function)
+      mtl_release(cache->function);
+   if (cache->library)
+      mtl_release(cache->library);
+   simple_mtx_destroy(&cache->lock);
+}
+
+/* Predicates the draws in the render encoder that is open, if there is one
+ * whose vertex work a predicate draw can join. Returns false, having recorded
+ * nothing, otherwise. */
+static bool
+kk_predicate_draws_in_render(struct kk_cmd_buffer *cmd,
+                             const struct kk_draw_command *data,
+                             uint64_t out_addr, uint64_t in_addr,
+                             uint32_t out_stride_el, uint32_t in_stride_el)
+{
+   mtl_render_encoder *encoder = cmd->metal.render;
+   const struct kk_shader *vs = cmd->state.shaders[MESA_SHADER_VERTEX];
+
+   /* Tessellation and geometry dispatch compute anyway; the predicate draw
+    * would need vertex amplification to match a multiview encoder. */
+   if (encoder == NULL || vs == NULL || cmd->state.gfx.render.view_mask ||
+       cmd->state.shaders[MESA_SHADER_TESS_EVAL] ||
+       cmd->state.shaders[MESA_SHADER_GEOMETRY])
+      return false;
+
+   assert(data->predicate_count <= ARRAY_SIZE(data->predicate_op));
+   uint64_t args_addr[ARRAY_SIZE(data->predicate_op)];
+   for (uint32_t i = 0; i < data->predicate_count; i++) {
+      const struct kk_predicate_args args = {
+         .out = out_addr,
+         .in = i == 0 ? in_addr : out_addr,
+         .value = data->predicate_addr[i],
+         .out_stride_el = out_stride_el,
+         .in_stride_el = i == 0 ? in_stride_el : out_stride_el,
+         .op = data->predicate_op[i],
+      };
+      struct kk_ptr args_gpu = kk_pool_upload(cmd, &args, sizeof(args), 8u);
+      if (unlikely(!args_gpu.gpu))
+         return false;
+      args_addr[i] = args_gpu.gpu;
+   }
+
+   mtl_render_pipeline_state *pipeline =
+      kk_get_predicate_pipeline(kk_cmd_buffer_device(cmd), vs);
+   if (pipeline == NULL)
+      return false;
+
+   mtl_render_set_pipeline_state(encoder, pipeline);
+   for (uint32_t i = 0; i < data->predicate_count; i++) {
+      mtl_set_address(cmd->argument_table, args_addr[i], 0u);
+      mtl_draw_primitives(encoder, MTL_PRIMITIVE_TYPE_POINT, 0u,
+                          data->draw_count, 1u, 0u);
+      /* The next predicate reads what this one wrote; the draws read the
+       * patched commands as they start their vertex work. */
+      mtl_barrier_after_encoder_stages(encoder, MTL_STAGE_VERTEX,
+                                       MTL_STAGE_VERTEX,
+                                       MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+   }
+
+   mtl_set_address(cmd->argument_table, cmd->state.root_addr, 0u);
+   mtl_render_set_pipeline_state(encoder, vs->pipeline.gfx.render);
+   return true;
+}
+
 /* Returns true if the call succeeds. */
 static bool
 kk_predicate_draws(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
@@ -1662,6 +1841,10 @@ kk_predicate_draws(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
    uint64_t in_addr = data->indirect_command.addr;
    uint32_t out_stride_el = out_stride / sizeof(uint32_t);
    uint32_t in_stride_el = data->indirect_command.stride / sizeof(uint32_t);
+
+   if (kk_predicate_draws_in_render(cmd, data, patched.gpu, in_addr,
+                                    out_stride_el, in_stride_el))
+      goto done;
 
    /* TODO_KOSMICKRISP: This can be accomplished more efficiently using device
     * generated commands, constructing an indirect command buffer on the GPU
@@ -1703,6 +1886,7 @@ kk_predicate_draws(struct kk_cmd_buffer *cmd, struct kk_draw_command *data)
                                        MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
    }
 
+done:
    data->indirect_command.addr = patched.gpu;
    data->indirect_command.stride = out_stride;
    data->predicate_count = 0;

@@ -13,11 +13,13 @@
 #include "kk_query_table.h"
 #include "kk_queue.h"
 
+#include "kosmickrisp/bridge/mtl_format.h"
 #include "kosmickrisp/bridge/mtl_types.h"
 
 #include "kosmickrisp/clc/kk_precompiled_shader.h"
 #include "libkk_shaders.h"
 
+#include "compiler/shader_enums.h"
 #include "util/u_dynarray.h"
 
 #include "vk_device.h"
@@ -77,6 +79,24 @@ struct kk_precompiled_cache {
    struct kk_precompiled_shader shaders[LIBKK_NUM_PROGRAMS];
 };
 
+#define KK_PREDICATE_PIPELINES 16
+
+/* Render pipelines that predicate indirect draws from the vertex stage of a
+ * render encoder, so that drawIndirectCount inside a render pass does not end
+ * the pass to dispatch the compute predicate. Keyed by the color attachment
+ * formats and sample count the encoder needs pipelines to match. */
+struct kk_predicate_pipelines {
+   simple_mtx_t lock;
+   mtl_library *library;
+   mtl_function_descriptor *function;
+   uint32_t count;
+   struct {
+      enum mtl_pixel_format rt_formats[MAX_DRAW_BUFFERS];
+      uint32_t sample_count;
+      mtl_render_pipeline_state *pipeline;
+   } entries[KK_PREDICATE_PIPELINES];
+};
+
 struct kk_device {
    struct vk_device vk;
 
@@ -105,6 +125,8 @@ struct kk_device {
    struct kk_bo *heap;
    util_once_flag heap_init_once;
 
+   struct kk_predicate_pipelines predicate_pipelines;
+
    bool gpu_capture_active;
 };
 
@@ -120,6 +142,7 @@ VkResult kk_device_init_meta(struct kk_device *dev);
 void kk_device_finish_meta(struct kk_device *dev);
 VkResult kk_device_init_lib(struct kk_device *dev);
 void kk_device_finish_lib(struct kk_device *dev);
+void kk_device_finish_predicate_pipelines(struct kk_device *dev);
 void kk_device_add_heap_to_residency_set(struct kk_device *dev, mtl_heap *heap);
 void kk_device_remove_heap_from_residency_set(struct kk_device *dev,
                                               mtl_heap *heap);

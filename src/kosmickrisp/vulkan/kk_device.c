@@ -302,6 +302,7 @@ kk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    /* We need to initialize the device residency set before any bo is created. */
    simple_mtx_init(&dev->residency_set.mutex, mtx_plain);
+   simple_mtx_init(&dev->predicate_pipelines.lock, mtx_plain);
    dev->residency_set.handle = mtl_new_residency_set(dev->mtl_handle);
    if (dev->residency_set.handle == NULL)
       goto fail_compiler;
@@ -354,6 +355,7 @@ fail_mem_cache:
 fail_vab_memory:
    mtl_release(dev->residency_set.handle);
    simple_mtx_destroy(&dev->residency_set.mutex);
+   simple_mtx_destroy(&dev->predicate_pipelines.lock);
 fail_compiler:
    kk_release_compiler(dev);
 fail_init:
@@ -395,6 +397,7 @@ kk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    /* Release the residency set last once all BOs are released. */
    mtl_release(dev->residency_set.handle);
    simple_mtx_destroy(&dev->residency_set.mutex);
+   kk_device_finish_predicate_pipelines(dev);
 
    kk_release_compiler(dev);
 
