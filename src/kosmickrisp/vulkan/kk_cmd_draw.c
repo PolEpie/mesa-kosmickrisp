@@ -11,6 +11,7 @@
 
 #include "kk_buffer.h"
 #include "kk_cmd_buffer.h"
+#include "kk_debug.h"
 #include "kk_format.h"
 #include "kk_image_view.h"
 #include "kk_instance.h"
@@ -249,6 +250,85 @@ kk_set_color_attachments(mtl_render_pass_descriptor *pass_descriptor,
    }
 }
 
+static bool
+kk_attachment_can_merge(const struct kk_attachment *att, bool resuming)
+{
+   /* A resumed pass does not load, and a pass that clears has to start from
+    * what it cleared, which a chain that loads cannot do. */
+   return !att->iview ||
+          (att->resolve_mode == VK_RESOLVE_MODE_NONE &&
+           (resuming || att->load_op != VK_ATTACHMENT_LOAD_OP_CLEAR));
+}
+
+/* A pass that suspends or resumes is recorded as a piece of a Metal render
+ * pass that is suspended and resumed from piece to piece, so that the
+ * attachments of a pass split over command buffers stay in tile memory instead
+ * of being stored and loaded by each. kk_queue_commit_segments chains the
+ * pieces that follow each other.
+ *
+ * Metal needs the passes it suspends and resumes to be equal, so every piece
+ * loads and stores all of its attachments. A pass that clears, and passes
+ * with resolves, are left out: they are recorded as ordinary passes, which
+ * store what they render when they suspend. */
+static void
+kk_setup_merge_descriptor(struct kk_cmd_buffer *cmd,
+                          mtl_render_pass_descriptor *pass_descriptor)
+{
+   struct kk_graphics_state *gfx = &cmd->state.gfx;
+   const struct kk_rendering_state *render = &gfx->render;
+
+   if (KK_DEBUG(NO_MERGE_PASSES) || render->fsr_att.iview ||
+       !(render->flags &
+         (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_RESUMING_BIT)))
+      return;
+
+   const bool resuming = render->flags & VK_RENDERING_RESUMING_BIT;
+   bool any = render->depth_att.iview || render->stencil_att.iview;
+   if (!kk_attachment_can_merge(&render->depth_att, resuming) ||
+       !kk_attachment_can_merge(&render->stencil_att, resuming))
+      return;
+   for (uint32_t i = 0; i < render->color_att_count; i++) {
+      if (!kk_attachment_can_merge(&render->color_att[i], resuming))
+         return;
+      any |= render->color_att[i].iview != NULL;
+   }
+   if (!any)
+      return;
+
+   mtl_render_pass_descriptor *copy =
+      mtl_new_render_pass_descriptor_copy(pass_descriptor);
+   for (uint32_t i = 0; i < render->color_att_count; i++) {
+      const uint8_t logical_index = render->color_map[i];
+      if (!render->color_att[i].iview ||
+          logical_index == MESA_VK_ATTACHMENT_UNUSED)
+         continue;
+      mtl_render_pass_attachment_descriptor *attachment =
+         mtl_render_pass_descriptor_get_color_attachment(copy, logical_index);
+      mtl_render_pass_attachment_descriptor_set_load_action(
+         attachment, MTL_LOAD_ACTION_LOAD);
+      mtl_render_pass_attachment_descriptor_set_store_action(
+         attachment, MTL_STORE_ACTION_STORE);
+   }
+   if (render->depth_att.iview) {
+      mtl_render_pass_attachment_descriptor *attachment =
+         mtl_render_pass_descriptor_get_depth_attachment(copy);
+      mtl_render_pass_attachment_descriptor_set_load_action(
+         attachment, MTL_LOAD_ACTION_LOAD);
+      mtl_render_pass_attachment_descriptor_set_store_action(
+         attachment, MTL_STORE_ACTION_STORE);
+   }
+   if (render->stencil_att.iview) {
+      mtl_render_pass_attachment_descriptor *attachment =
+         mtl_render_pass_descriptor_get_stencil_attachment(copy);
+      mtl_render_pass_attachment_descriptor_set_load_action(
+         attachment, MTL_LOAD_ACTION_LOAD);
+      mtl_render_pass_attachment_descriptor_set_store_action(
+         attachment, MTL_STORE_ACTION_STORE);
+   }
+   mtl_render_pass_descriptor_set_visibility_accumulate(copy);
+   gfx->merge_descriptor = copy;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                      const VkRenderingInfo *pRenderingInfo)
@@ -450,8 +530,10 @@ kk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    /* Rendering with no attachments requires pushing the start of the render
     * pass to first pipeline binding to know sample count. */
    cmd->state.gfx.render_pass_descriptor = pass_descriptor;
-   if (!no_framebuffer)
+   if (!no_framebuffer) {
+      kk_setup_merge_descriptor(cmd, pass_descriptor);
       cs_start_render(cmd);
+   }
 
    /* Store descriptor in case we need to restart the pass at pipeline barrier,
     * but force loads */
@@ -640,11 +722,12 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
 
    kk_apply_attachment_store_ops(cmd, false);
 
-   if (render->flags & VK_RENDERING_SUSPENDING_BIT) {
+   /* A piece of a chain is ordered by the commit of the chain instead */
+   if ((render->flags & VK_RENDERING_SUSPENDING_BIT) &&
+       !cmd->metal.render_merge) {
       /* We assume suspending render passes are at the end of the command buffer
        * so avoid adding pending stages which would force us to create a compute
-       * encoder. Hopefully we'll be able to properly support suspend+resume at
-       * some point which will make this barrier obsolete. */
+       * encoder. */
       mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
                                MTL_STAGE_FRAGMENT,
                                MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
@@ -654,6 +737,10 @@ kk_CmdEndRendering2KHR(VkCommandBuffer commandBuffer,
    cs_end(cmd);
    mtl_release(cmd->state.gfx.render_pass_descriptor);
    cmd->state.gfx.render_pass_descriptor = NULL;
+   if (cmd->state.gfx.merge_descriptor) {
+      mtl_release(cmd->state.gfx.merge_descriptor);
+      cmd->state.gfx.merge_descriptor = NULL;
+   }
 
    if (render->flags &
        (VK_RENDERING_SUSPENDING_BIT | VK_RENDERING_CUSTOM_RESOLVE_BIT_EXT))
@@ -1002,6 +1089,10 @@ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
          color_attachment_map_changed = true;
       }
    }
+   if (needs_restart && cmd->state.gfx.merge_descriptor) {
+      mtl_release(cmd->state.gfx.merge_descriptor);
+      cmd->state.gfx.merge_descriptor = NULL;
+   }
    /* If render pass state changes and the pass is currently active, end the
     * current encoder and prepare to restart it */
    bool active_render = cmd->metal.render != NULL;
@@ -1011,9 +1102,10 @@ kk_flush_render_pass(struct kk_cmd_buffer *cmd)
          kk_apply_attachment_store_ops(cmd, true);
       }
 
-      mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
-                               MTL_STAGE_FRAGMENT,
-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      if (!cmd->metal.render_merge)
+         mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
+                                  MTL_STAGE_FRAGMENT,
+                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
       cs_end(cmd);
       kk_cmd_buffer_dirty_all_gfx(cmd);
       cmd->state.gfx.need_to_start_render_pass = true;

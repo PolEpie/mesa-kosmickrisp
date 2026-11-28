@@ -9,7 +9,9 @@
 
 #include "kk_buffer.h"
 #include "kk_cmd_pool.h"
+#include "kk_debug.h"
 #include "kk_descriptor_set_layout.h"
+#include "kk_device.h"
 #include "kk_entrypoints.h"
 #include "kk_format.h"
 #include "kk_image_view.h"
@@ -58,6 +60,56 @@ kk_cmd_release_resources(struct kk_device *dev, struct kk_cmd_buffer *cmd)
    util_dynarray_clear(&cmd->post_render_writes);
    util_dynarray_clear(&cmd->ts_resolves);
    util_dynarray_clear(&cmd->ts_stage_map);
+}
+
+static void
+kk_cmd_release_segments(struct kk_cmd_buffer *cmd)
+{
+   struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
+
+   util_dynarray_foreach(&cmd->metal.segments, struct kk_cmd_segment, seg) {
+      kk_cmd_pool_return_cmd_buf(pool, seg->cmd_buf);
+      if (seg->merge_desc)
+         mtl_release(seg->merge_desc);
+      if (seg->allocator)
+         kk_cmd_pool_return_merge_allocator(pool, seg->allocator);
+   }
+   util_dynarray_clear(&cmd->metal.segments);
+
+   if (cmd->metal.segment.merge_desc)
+      mtl_release(cmd->metal.segment.merge_desc);
+   if (cmd->metal.segment.allocator)
+      kk_cmd_pool_return_merge_allocator(pool, cmd->metal.segment.allocator);
+   memset(&cmd->metal.segment, 0, sizeof(cmd->metal.segment));
+   cmd->metal.segment_has_work = false;
+}
+
+static void
+kk_cmd_split_segment(struct kk_cmd_buffer *cmd, bool merge)
+{
+   struct kk_cmd_pool *pool = kk_cmd_buffer_pool(cmd);
+   mtl_command_buffer *next = kk_cmd_pool_get_cmd_buf(pool);
+   mtl_command_allocator *allocator =
+      merge ? kk_cmd_pool_get_merge_allocator(pool) : NULL;
+   if (next == NULL || (merge && allocator == NULL)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
+   mtl_end_command_buffer(cmd->metal.cmd_buf);
+   if (cmd->metal.segment_has_work || cmd->metal.segment.merge_desc) {
+      cmd->metal.segment.cmd_buf = cmd->metal.cmd_buf;
+      util_dynarray_append(&cmd->metal.segments, cmd->metal.segment);
+   } else {
+      kk_cmd_pool_return_cmd_buf(pool, cmd->metal.cmd_buf);
+   }
+   memset(&cmd->metal.segment, 0, sizeof(cmd->metal.segment));
+   cmd->metal.segment_has_work = false;
+
+   cmd->metal.cmd_buf = next;
+   cmd->metal.segment.allocator = allocator;
+   mtl_begin_command_buffer(cmd->metal.cmd_buf,
+                            merge ? allocator : cmd->metal.allocator);
 }
 
 /* Ends Metal command buffer recording and returns allocator to pool for reuse */
@@ -111,6 +163,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
 
    /* Ensure closed command buffer for safe returns to pool */
    end_recording(cmd);
+   kk_cmd_release_segments(cmd);
    if (cmd->metal.cmd_buf)
       kk_cmd_pool_return_cmd_buf(pool, cmd->metal.cmd_buf);
    cmd->metal.cmd_buf = NULL;
@@ -122,6 +175,7 @@ kk_destroy_cmd_buffer(struct vk_command_buffer *vk_cmd_buffer)
 
    kk_cmd_release_resources(dev, cmd);
    util_dynarray_fini(&cmd->large_bos);
+   util_dynarray_fini(&cmd->metal.segments);
    util_dynarray_fini(&cmd->post_render_writes);
    util_dynarray_fini(&cmd->ts_resolves);
    util_dynarray_fini(&cmd->ts_stage_map);
@@ -157,6 +211,7 @@ kk_create_cmd_buffer(struct vk_command_pool *vk_pool,
    cmd->ts_resolves = UTIL_DYNARRAY_INIT;
    cmd->ts_stage_map = UTIL_DYNARRAY_INIT;
    cmd->post_render_writes = UTIL_DYNARRAY_INIT;
+   cmd->metal.segments = UTIL_DYNARRAY_INIT;
 
    {
       mtl_argument_table_descriptor *desc = mtl_new_argument_table_descriptor();
@@ -191,6 +246,7 @@ kk_reset_cmd_buffer_internal(struct kk_cmd_buffer *cmd)
 
    /* Ensure closed command buffer so we can start it again */
    end_recording(cmd);
+   kk_cmd_release_segments(cmd);
    kk_cmd_release_resources(dev, cmd);
 
    cmd->uploader.bo = NULL;
@@ -329,8 +385,25 @@ cs_start_render(struct kk_cmd_buffer *cmd)
    /* Ensure no other active encoder, aka compute */
    cs_end(cmd);
 
-   cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
-      cmd->metal.cmd_buf, state->render_pass_descriptor);
+   const bool merge = state->merge_descriptor != NULL;
+   if (cmd->metal.segment.merge_desc || merge)
+      kk_cmd_split_segment(cmd, merge);
+
+   if (merge) {
+      mtl_retain(state->merge_descriptor);
+      cmd->metal.segment.merge_desc = state->merge_descriptor;
+      cmd->metal.segment.suspends =
+         state->render.flags & VK_RENDERING_SUSPENDING_BIT;
+      cmd->metal.segment.resumes =
+         state->render.flags & VK_RENDERING_RESUMING_BIT;
+      cmd->metal.render = mtl_new_render_command_encoder_with_options(
+         cmd->metal.cmd_buf, state->merge_descriptor, true, true);
+   } else {
+      cmd->metal.render = mtl_new_render_command_encoder_with_descriptor(
+         cmd->metal.cmd_buf, state->render_pass_descriptor);
+   }
+   cmd->metal.render_merge = merge;
+   cmd->metal.segment_has_work = true;
 
    kk_cmd_flush_pending_barriers(cmd, cmd->metal.render);
    kk_encoder_update_debug(cmd, cmd->metal.render);
@@ -382,15 +455,19 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
    /* If we are inside render, we need to force a restart later */
    if (cmd->metal.render) {
       kk_apply_attachment_store_ops(cmd, true);
-      mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
-                               MTL_STAGE_FRAGMENT,
-                               MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+      if (!cmd->metal.render_merge)
+         mtl_barrier_after_stages(cmd->metal.render, MTL_STAGE_FRAGMENT,
+                                  MTL_STAGE_FRAGMENT,
+                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
       cs_end(cmd);
       kk_cmd_buffer_dirty_all_gfx(cmd);
       cmd->state.gfx.need_to_start_render_pass = true;
    }
 
    if (cmd->metal.compute == NULL) {
+      if (cmd->metal.segment.merge_desc)
+         kk_cmd_split_segment(cmd, false);
+      cmd->metal.segment_has_work = true;
       cmd->metal.compute = mtl_new_compute_command_encoder(cmd->metal.cmd_buf);
       mtl_compute_set_argument_table(cmd->metal.compute, cmd->argument_table);
       kk_encoder_update_debug(cmd, cmd->metal.compute);
@@ -410,17 +487,26 @@ cs_get_compute(struct kk_cmd_buffer *cmd)
 }
 
 static void
-end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder)
+end_encoder(struct kk_cmd_buffer *cmd, mtl_command_encoder *encoder, bool merge)
 {
    struct kk_device *dev = kk_cmd_buffer_device(cmd);
 
-   /* Resolving the counter heap is part of MTL_STAGE_BLIT. */
-   if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) > 0u)
+   /* Resolving the counter heap is part of MTL_STAGE_BLIT. Merged passes are
+    * split into their own command buffer for the resolve instead. */
+   if (!merge &&
+       util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) > 0u)
       mtl_barrier_after_stages(encoder, kk_enabled_stages(dev), MTL_STAGE_BLIT,
                                MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
 
    mtl_end_encoding(encoder);
    mtl_release(encoder);
+
+   if (util_dynarray_num_elements(&cmd->ts_resolves, struct kk_ts_resolve) >
+       0) {
+      if (cmd->metal.segment.merge_desc)
+         kk_cmd_split_segment(cmd, false);
+      cmd->metal.segment_has_work = true;
+   }
 
    /* Fold the pending timestamp counter-heap resolves into `cmd_buf` */
    util_dynarray_foreach(&cmd->ts_resolves, struct kk_ts_resolve, r) {
@@ -567,8 +653,9 @@ cs_end(struct kk_cmd_buffer *cmd)
 
    /* Render first as it may open a compute encoder for post render writes. */
    if (cmd->metal.render) {
-      end_encoder(cmd, cmd->metal.render);
+      end_encoder(cmd, cmd->metal.render, cmd->metal.render_merge);
       cmd->metal.render = NULL;
+      cmd->metal.render_merge = false;
 
       /* The stage map is only valid for the current render encoder */
       util_dynarray_clear(&cmd->ts_stage_map);
@@ -576,7 +663,7 @@ cs_end(struct kk_cmd_buffer *cmd)
    }
 
    if (cmd->metal.compute) {
-      end_encoder(cmd, cmd->metal.compute);
+      end_encoder(cmd, cmd->metal.compute, false);
       cmd->metal.compute = NULL;
    }
 }
@@ -685,10 +772,11 @@ kk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
       if (cmd->state.gfx.render.samples > 1 ||
           kk_barrier_requires_encoder_split(cmd, pDependencyInfo)) {
          kk_apply_attachment_store_ops(cmd, true);
-         mtl_barrier_after_stages(cmd->metal.render,
-                                  after_stages | MTL_STAGE_FRAGMENT,
-                                  before_stages | MTL_STAGE_FRAGMENT,
-                                  MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
+         if (!cmd->metal.render_merge)
+            mtl_barrier_after_stages(cmd->metal.render,
+                                     after_stages | MTL_STAGE_FRAGMENT,
+                                     before_stages | MTL_STAGE_FRAGMENT,
+                                     MTL_VISIBILITY_OPTION_RESOURCE_ALIAS);
          cs_end(cmd);
          cs_start_render(cmd);
       } else {
@@ -1151,7 +1239,7 @@ kk_get_attachment_store_op(const struct kk_attachment *attachment,
 void
 kk_apply_attachment_store_ops(struct kk_cmd_buffer *cmd, bool force_store)
 {
-   if (!cmd->metal.render)
+   if (!cmd->metal.render || cmd->metal.render_merge)
       return;
 
    struct kk_rendering_state *render = &cmd->state.gfx.render;
